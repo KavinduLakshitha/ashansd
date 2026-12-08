@@ -29,6 +29,8 @@ import axios from '@/lib/api/axios';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { DatePickerWithRange } from '@/components/DateRange';
 import BankAccountSelect from '@/components/BankAccountSelect';
+import CashBookSelect from '@/components/CashBookSelect';
+import CustomerPaymentsTab from '@/components/CustomerPaymentsTab';
 import { format } from 'date-fns';
 import { AxiosError } from 'axios';
 import { toast } from '@/hooks/use-toast';
@@ -172,10 +174,19 @@ const buildPendingCreditRows = (
 
 interface MarkDepositedDialogState {
   isOpen: boolean;
-  cheque: Cheque | null;
+  cheques: Cheque[];
   depositedDate: string;
   bankAccountId: string;
 }
+
+interface RealizeDialogState {
+  isOpen: boolean;
+  cheques: Cheque[];
+  realizedDate: string;
+}
+
+const sumChequeAmounts = (cheques: Cheque[]) =>
+  cheques.reduce((sum, cheque) => sum + Number(cheque.Amount || 0), 0);
 
 type SettleMethod = 'CASH' | 'BANK_TRANSFER' | 'CHEQUE';
 
@@ -183,7 +194,9 @@ interface SettleCreditDialogState {
   isOpen: boolean;
   credit: Credit | null;
   method: SettleMethod | '';
+  paymentDate: string;
   bankAccountId: string;
+  cashBookId: string;
   chequeNumber: string;
   chequeDate: string;
   chequeBank: string;
@@ -193,7 +206,9 @@ const emptySettleCreditDialog: SettleCreditDialogState = {
   isOpen: false,
   credit: null,
   method: '',
+  paymentDate: '',
   bankAccountId: '',
+  cashBookId: '',
   chequeNumber: '',
   chequeDate: '',
   chequeBank: '',
@@ -212,6 +227,9 @@ const PaymentManagement = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [processingIds, setProcessingIds] = useState<Set<string | number>>(new Set());
+  // Selected cheques for bulk deposit / realize
+  const [selectedInHandIds, setSelectedInHandIds] = useState<Set<string | number>>(new Set());
+  const [selectedFloatingIds, setSelectedFloatingIds] = useState<Set<string | number>>(new Set());
   const [customers, setCustomers] = useState<Customer[]>([]);
   // Multi-select customer filter. Empty = all customers.
   const [selectedCustomers, setSelectedCustomers] = useState<number[]>([]);
@@ -265,6 +283,19 @@ const PaymentManagement = () => {
     [pendingPayments.pendingCredits, pendingPayments.pendingOpeningBalances]
   );
 
+  const toggleChequeSelection = (
+    setter: React.Dispatch<React.SetStateAction<Set<string | number>>>,
+    id: string | number,
+    checked: boolean
+  ) => {
+    setter((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
   const { inHandCheques, floatingCheques } = useMemo(() => {
     const inHand: Cheque[] = [];
     const floating: Cheque[] = [];
@@ -286,6 +317,16 @@ const PaymentManagement = () => {
   const chequeOnHandTotal = useMemo(
     () => inHandCheques.reduce((sum, cheque) => sum + Number(cheque.Amount || 0), 0),
     [inHandCheques]
+  );
+
+  // Drop selections for cheques that are no longer in the list (after reload)
+  const selectedInHandCheques = useMemo(
+    () => inHandCheques.filter((cheque) => selectedInHandIds.has(cheque.ChequePaymentID)),
+    [inHandCheques, selectedInHandIds]
+  );
+  const selectedFloatingCheques = useMemo(
+    () => floatingCheques.filter((cheque) => selectedFloatingIds.has(cheque.ChequePaymentID)),
+    [floatingCheques, selectedFloatingIds]
   );
 
   const floatingChequeTotal = useMemo(
@@ -333,10 +374,19 @@ const PaymentManagement = () => {
 
   const [markDepositedDialog, setMarkDepositedDialog] = useState<MarkDepositedDialogState>({
     isOpen: false,
-    cheque: null,
+    cheques: [],
     depositedDate: format(new Date(), 'yyyy-MM-dd'),
     bankAccountId: '',
   });
+  const [realizeDialog, setRealizeDialog] = useState<RealizeDialogState>({
+    isOpen: false,
+    cheques: [],
+    realizedDate: format(new Date(), 'yyyy-MM-dd'),
+  });
+  const [chequeActionBusy, setChequeActionBusy] = useState(false);
+  // Keep the open tab when the list reloads after an action
+  const [activeTab, setActiveTab] = useState<'credit' | 'cheques' | 'payments'>('credit');
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
 
   const fetchCustomers = useCallback(async () => {
     try {
@@ -438,6 +488,7 @@ const PaymentManagement = () => {
       }      
     } finally {
       setLoading(false);
+      setHasLoadedOnce(true);
     }
   // }, [selectedCustomer, dueDateRange, saleDateRange, activeDateFilter, getBusinessLineID]);
   }, [selectedCustomers, dueDateRange, saleDateRange, activeDateFilter, dateFilterMode, upToDate, saleUpToDate, dueOnDate, saleOnDate, getBusinessLineID]);
@@ -541,13 +592,58 @@ const PaymentManagement = () => {
 
   // Open confirmation dialog for Realize Cheque
   const confirmRealizeCheque = (cheque: Cheque) => {
-    setConfirmDialog({
+    openRealizeDialog([cheque]);
+  };
+
+  const openRealizeDialog = (cheques: Cheque[]) => {
+    if (cheques.length === 0) return;
+    setRealizeDialog({
       isOpen: true,
-      type: 'realize',
-      paymentId: cheque.ChequePaymentID,
-      title: 'Realize Cheque',
-      description: `Are you sure you want to realize cheque #${cheque.ChequeNumber} for ${cheque.CustomerName} with amount Rs. ${Number(cheque.Amount).toFixed(2)}?`
+      cheques,
+      realizedDate: format(new Date(), 'yyyy-MM-dd'),
     });
+  };
+
+  const closeRealizeDialog = () => {
+    if (chequeActionBusy) return;
+    setRealizeDialog((prev) => ({ ...prev, isOpen: false, cheques: [] }));
+  };
+
+  const handleRealizeCheques = async () => {
+    const { cheques, realizedDate } = realizeDialog;
+    if (cheques.length === 0 || !realizedDate) return;
+    const ids = cheques.map((cheque) => cheque.ChequePaymentID);
+
+    try {
+      setChequeActionBusy(true);
+      setProcessingIds((prev) => new Set([...prev, ...ids]));
+      const response = await axios.put(
+        `${process.env.NEXT_PUBLIC_API_URL}/payments/cheques/realize`,
+        { chequePaymentIds: ids, realizedDate }
+      );
+      setRealizeDialog((prev) => ({ ...prev, isOpen: false, cheques: [] }));
+      setSelectedFloatingIds(new Set());
+      await fetchPendingPayments();
+      toast({
+        title: 'Success',
+        description: response.data?.message || 'Cheque realized',
+        duration: 3000,
+      });
+    } catch (err: unknown) {
+      const errorMessage =
+        err instanceof AxiosError
+          ? err.response?.data?.message || 'Error realizing cheque'
+          : 'Error realizing cheque';
+      setError(`Error: ${errorMessage}`);
+      toast({ variant: 'destructive', title: 'Error', description: errorMessage, duration: 4000 });
+    } finally {
+      setChequeActionBusy(false);
+      setProcessingIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+    }
   };
 
   // Open confirmation dialog for Bounce Cheque
@@ -577,6 +673,7 @@ const PaymentManagement = () => {
       ...emptySettleCreditDialog,
       isOpen: true,
       credit,
+      paymentDate: format(new Date(), 'yyyy-MM-dd'),
       chequeDate: format(new Date(), 'yyyy-MM-dd'),
     });
   };
@@ -587,32 +684,34 @@ const PaymentManagement = () => {
   };
 
   const settleCreditReady = (() => {
-    const { credit, method, bankAccountId, chequeNumber, chequeDate, chequeBank } = settleCreditDialog;
-    if (!credit || !method) return false;
+    const { credit, method, paymentDate, bankAccountId, chequeNumber, chequeDate, chequeBank } = settleCreditDialog;
+    if (!credit || !method || !paymentDate) return false;
     if (method === 'BANK_TRANSFER') return Boolean(bankAccountId);
     if (method === 'CHEQUE') return Boolean(chequeNumber.trim() && chequeDate && chequeBank.trim());
     return true;
   })();
 
   const handleSettleCreditWithMethod = async () => {
-    const { credit, method, bankAccountId, chequeNumber, chequeDate, chequeBank } = settleCreditDialog;
+    const { credit, method, paymentDate, bankAccountId, cashBookId, chequeNumber, chequeDate, chequeBank } = settleCreditDialog;
     if (!credit || !method || !settleCreditReady) return;
 
     const amount = parseFloat(Number(credit.Amount).toFixed(2));
     const payload = {
       amount,
       paymentMethod: method,
-      settledDate: format(new Date(), 'yyyy-MM-dd'),
+      settledDate: paymentDate,
       selectedItems: [
         { type: 'credit', creditPaymentId: credit.CreditPaymentID, amount },
       ],
       ...(method === 'BANK_TRANSFER' && { bankAccountId: Number(bankAccountId) }),
+      ...(method === 'CASH' && cashBookId && { cashBookId: Number(cashBookId) }),
       ...(method === 'CHEQUE' && {
         cheques: [
           {
             chequeNumber: chequeNumber.trim(),
             bank: chequeBank.trim(),
             realizeDate: chequeDate,
+            receivedDate: paymentDate,
             chequeStage: 'in_hand',
             amount,
           },
@@ -830,34 +929,41 @@ const PaymentManagement = () => {
     }
   };
 
-  const openMarkDepositedDialog = (cheque: Cheque) => {
-    setMarkDepositedDialog({
+  const openMarkDepositedDialog = (chequeOrCheques: Cheque | Cheque[]) => {
+    const cheques = Array.isArray(chequeOrCheques) ? chequeOrCheques : [chequeOrCheques];
+    if (cheques.length === 0) return;
+    setMarkDepositedDialog((prev) => ({
       isOpen: true,
-      cheque,
+      cheques,
       depositedDate: format(new Date(), 'yyyy-MM-dd'),
-      bankAccountId: '',
-    });
+      // Remember the last account used; most cheques go to the same one
+      bankAccountId: prev.bankAccountId,
+    }));
   };
 
   const closeMarkDepositedDialog = () => {
-    setMarkDepositedDialog((prev) => ({ ...prev, isOpen: false, cheque: null }));
+    if (chequeActionBusy) return;
+    setMarkDepositedDialog((prev) => ({ ...prev, isOpen: false, cheques: [] }));
   };
 
   const handleMarkChequeDeposited = async () => {
-    const { cheque, depositedDate, bankAccountId } = markDepositedDialog;
-    if (!cheque || !bankAccountId) return;
+    const { cheques, depositedDate, bankAccountId } = markDepositedDialog;
+    if (cheques.length === 0 || !bankAccountId) return;
+    const ids = cheques.map((cheque) => cheque.ChequePaymentID);
 
     try {
-      setProcessingIds((prev) => new Set(prev).add(cheque.ChequePaymentID));
-      await axios.put(
-        `${process.env.NEXT_PUBLIC_API_URL}/payments/cheque/${cheque.ChequePaymentID}/deposit`,
-        { depositedDate, bankAccountId: Number(bankAccountId) }
+      setChequeActionBusy(true);
+      setProcessingIds((prev) => new Set([...prev, ...ids]));
+      const response = await axios.put(
+        `${process.env.NEXT_PUBLIC_API_URL}/payments/cheques/deposit`,
+        { chequePaymentIds: ids, depositedDate, bankAccountId: Number(bankAccountId) }
       );
-      closeMarkDepositedDialog();
+      setMarkDepositedDialog((prev) => ({ ...prev, isOpen: false, cheques: [] }));
+      setSelectedInHandIds(new Set());
       await fetchPendingPayments();
       toast({
         title: 'Success',
-        description: 'Cheque marked as deposited and moved to floating.',
+        description: `${response.data?.message || 'Cheque deposited'}. Moved to floating.`,
         duration: 3000,
       });
     } catch (err: unknown) {
@@ -870,13 +976,14 @@ const PaymentManagement = () => {
         variant: 'destructive',
         title: 'Error',
         description: errorMessage,
-        duration: 3000,
+        duration: 4000,
       });
     } finally {
+      setChequeActionBusy(false);
       setProcessingIds((prev) => {
-        const newSet = new Set(prev);
-        newSet.delete(cheque.ChequePaymentID);
-        return newSet;
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
       });
     }
   };
@@ -1068,7 +1175,9 @@ const PaymentManagement = () => {
     }
   };
 
-  if (loading) {
+  // Only block the page on the very first load. Reloads after an action keep
+  // the page (and the open tab) on screen.
+  if (loading && !hasLoadedOnce) {
     return (
       <Card>
         <CardContent className="p-6">
@@ -1388,7 +1497,11 @@ const PaymentManagement = () => {
           </Alert>
         )}
         
-        <Tabs defaultValue="credit" className="mt-4 ml-4">
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) => setActiveTab(value as 'credit' | 'cheques' | 'payments')}
+          className="mt-4 ml-4"
+        >
           <TabsList>
             <TabsTrigger value="credit">
               Pending Credits ({pendingCreditRows.length})
@@ -1396,6 +1509,7 @@ const PaymentManagement = () => {
             <TabsTrigger value="cheques">
               Pending Cheques ({pendingPayments.pendingCheques.length})
             </TabsTrigger>
+            <TabsTrigger value="payments">Payments Received</TabsTrigger>
           </TabsList>
 
           <TabsContent value="cheques">
@@ -1404,12 +1518,37 @@ const PaymentManagement = () => {
                 <h3 className="text-lg font-semibold mb-3">
                   In hand ({inHandCheques.length})
                 </h3>
-                <p className="text-sm text-muted-foreground mb-4">
-                  Physical cheque received, but not yet deposited at the bank.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                  <p className="text-sm text-muted-foreground">
+                    Physical cheque received, but not yet deposited at the bank. Tick several to deposit them together.
+                  </p>
+                  <Button
+                    size="sm"
+                    onClick={() => openMarkDepositedDialog(selectedInHandCheques)}
+                    disabled={selectedInHandCheques.length === 0 || chequeActionBusy}
+                  >
+                    Deposit selected ({selectedInHandCheques.length})
+                    {selectedInHandCheques.length > 0 && ` · ${formatCurrency(sumChequeAmounts(selectedInHandCheques))}`}
+                  </Button>
+                </div>
                 <Table className="border">
                   <TableHeader className="bg-gray-50">
                     <TableRow>
+                      <TableHead className="w-10">
+                        <Checkbox
+                          aria-label="Select all cheques in hand"
+                          checked={
+                            inHandCheques.length > 0 &&
+                            selectedInHandCheques.length === inHandCheques.length
+                          }
+                          onCheckedChange={(checked) =>
+                            setSelectedInHandIds(
+                              checked ? new Set(inHandCheques.map((c) => c.ChequePaymentID)) : new Set()
+                            )
+                          }
+                          disabled={inHandCheques.length === 0}
+                        />
+                      </TableHead>
                       <TableHead className="text-black w-40 font-bold">Cheque #</TableHead>
                       <TableHead className="text-black font-bold">Customer</TableHead>
                       <TableHead className="text-black font-bold">Received</TableHead>
@@ -1422,7 +1561,19 @@ const PaymentManagement = () => {
                   </TableHeader>
                   <TableBody>
                   {inHandCheques.map((cheque) => (
-                    <TableRow key={cheque.ChequePaymentID}>
+                    <TableRow
+                      key={cheque.ChequePaymentID}
+                      data-state={selectedInHandIds.has(cheque.ChequePaymentID) ? 'selected' : undefined}
+                    >
+                      <TableCell>
+                        <Checkbox
+                          aria-label={`Select cheque ${cheque.ChequeNumber}`}
+                          checked={selectedInHandIds.has(cheque.ChequePaymentID)}
+                          onCheckedChange={(checked) =>
+                            toggleChequeSelection(setSelectedInHandIds, cheque.ChequePaymentID, checked === true)
+                          }
+                        />
+                      </TableCell>
                       <TableCell>{cheque.ChequeNumber}</TableCell>
                       <TableCell>{cheque.CustomerName}</TableCell>
                       <TableCell>
@@ -1472,7 +1623,7 @@ const PaymentManagement = () => {
                   ))}
                   {inHandCheques.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={8} className="text-center py-4">
+                      <TableCell colSpan={9} className="text-center py-4">
                         No cheques in hand
                       </TableCell>
                     </TableRow>
@@ -1485,12 +1636,37 @@ const PaymentManagement = () => {
                 <h3 className="text-lg font-semibold mb-3">
                   Floating ({floatingCheques.length})
                 </h3>
-                <p className="text-sm text-muted-foreground mb-4">
-                  Cheque has been deposited and is pending bank realization.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                  <p className="text-sm text-muted-foreground">
+                    Cheque has been deposited and is pending bank realization. Tick several to realize them together.
+                  </p>
+                  <Button
+                    size="sm"
+                    onClick={() => openRealizeDialog(selectedFloatingCheques)}
+                    disabled={selectedFloatingCheques.length === 0 || chequeActionBusy}
+                  >
+                    Realize selected ({selectedFloatingCheques.length})
+                    {selectedFloatingCheques.length > 0 && ` · ${formatCurrency(sumChequeAmounts(selectedFloatingCheques))}`}
+                  </Button>
+                </div>
                 <Table className="border">
                   <TableHeader className="bg-gray-50">
                     <TableRow>
+                      <TableHead className="w-10">
+                        <Checkbox
+                          aria-label="Select all floating cheques"
+                          checked={
+                            floatingCheques.length > 0 &&
+                            selectedFloatingCheques.length === floatingCheques.length
+                          }
+                          onCheckedChange={(checked) =>
+                            setSelectedFloatingIds(
+                              checked ? new Set(floatingCheques.map((c) => c.ChequePaymentID)) : new Set()
+                            )
+                          }
+                          disabled={floatingCheques.length === 0}
+                        />
+                      </TableHead>
                       <TableHead className="text-black w-40 font-bold">Cheque #</TableHead>
                       <TableHead className="text-black font-bold">Customer</TableHead>
                       <TableHead className="text-black font-bold">Deposited</TableHead>
@@ -1504,7 +1680,19 @@ const PaymentManagement = () => {
                   </TableHeader>
                   <TableBody>
                   {floatingCheques.map((cheque) => (
-                    <TableRow key={cheque.ChequePaymentID}>
+                    <TableRow
+                      key={cheque.ChequePaymentID}
+                      data-state={selectedFloatingIds.has(cheque.ChequePaymentID) ? 'selected' : undefined}
+                    >
+                      <TableCell>
+                        <Checkbox
+                          aria-label={`Select cheque ${cheque.ChequeNumber}`}
+                          checked={selectedFloatingIds.has(cheque.ChequePaymentID)}
+                          onCheckedChange={(checked) =>
+                            toggleChequeSelection(setSelectedFloatingIds, cheque.ChequePaymentID, checked === true)
+                          }
+                        />
+                      </TableCell>
                       <TableCell>{cheque.ChequeNumber}</TableCell>
                       <TableCell>{cheque.CustomerName}</TableCell>
                       <TableCell>
@@ -1563,7 +1751,7 @@ const PaymentManagement = () => {
                   ))}
                   {floatingCheques.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={9} className="text-center py-4">
+                      <TableCell colSpan={10} className="text-center py-4">
                         No floating cheques
                       </TableCell>
                     </TableRow>
@@ -1700,10 +1888,17 @@ const PaymentManagement = () => {
               </Table>
             </CardContent>
           </TabsContent>
+          <TabsContent value="payments">
+            <CustomerPaymentsTab
+              businessLineId={getBusinessLineID()}
+              customerIds={selectedCustomers}
+              onChanged={fetchPendingPayments}
+            />
+          </TabsContent>
         </Tabs>
       </Card>
 
-      {/* Mark Cheque Deposited Dialog */}
+      {/* Settle Credit Dialog */}
       <Dialog open={settleCreditDialog.isOpen} onOpenChange={(open) => !open && closeSettleCreditDialog()}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
@@ -1733,6 +1928,28 @@ const PaymentManagement = () => {
                 </SelectContent>
               </Select>
             </div>
+
+            <div>
+              <Label htmlFor="settle-payment-date">Payment received on</Label>
+              <Input
+                id="settle-payment-date"
+                type="date"
+                value={settleCreditDialog.paymentDate}
+                max={format(new Date(), 'yyyy-MM-dd')}
+                onChange={(e) =>
+                  setSettleCreditDialog((prev) => ({ ...prev, paymentDate: e.target.value }))
+                }
+              />
+            </div>
+
+            {settleCreditDialog.method === 'CASH' && (
+              <CashBookSelect
+                value={settleCreditDialog.cashBookId}
+                onChange={(value) =>
+                  setSettleCreditDialog((prev) => ({ ...prev, cashBookId: value }))
+                }
+              />
+            )}
 
             {settleCreditDialog.method === 'BANK_TRANSFER' && (
               <div>
@@ -1799,12 +2016,28 @@ const PaymentManagement = () => {
       <Dialog open={markDepositedDialog.isOpen} onOpenChange={(open) => !open && closeMarkDepositedDialog()}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Mark cheque as deposited</DialogTitle>
+            <DialogTitle>
+              {markDepositedDialog.cheques.length > 1
+                ? `Deposit ${markDepositedDialog.cheques.length} cheques`
+                : 'Mark cheque as deposited'}
+            </DialogTitle>
             <DialogDescription>
-              Record that the cheque has been deposited. It will move to floating until realized or bounced.
+              {markDepositedDialog.cheques.length > 1
+                ? `Total ${formatCurrency(sumChequeAmounts(markDepositedDialog.cheques))}. They will move to floating until realized or bounced.`
+                : 'Record that the cheque has been deposited. It will move to floating until realized or bounced.'}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
+            {markDepositedDialog.cheques.length > 1 && (
+              <div className="max-h-40 overflow-y-auto rounded-md border text-sm">
+                {markDepositedDialog.cheques.map((cheque) => (
+                  <div key={cheque.ChequePaymentID} className="flex justify-between gap-2 px-3 py-1.5 border-b last:border-b-0">
+                    <span>#{cheque.ChequeNumber} · {cheque.CustomerName}</span>
+                    <span className="tabular-nums">{formatCurrency(cheque.Amount)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             <div>
               <Label htmlFor="mark-deposited-date">Deposited date</Label>
               <Input
@@ -1833,9 +2066,73 @@ const PaymentManagement = () => {
             </Button>
             <Button
               onClick={handleMarkChequeDeposited}
-              disabled={!markDepositedDialog.bankAccountId || !markDepositedDialog.depositedDate}
+              disabled={!markDepositedDialog.bankAccountId || !markDepositedDialog.depositedDate || chequeActionBusy}
             >
-              Mark deposited
+              {chequeActionBusy
+                ? 'Saving...'
+                : markDepositedDialog.cheques.length > 1
+                  ? `Deposit ${markDepositedDialog.cheques.length} cheques`
+                  : 'Mark deposited'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={realizeDialog.isOpen} onOpenChange={(open) => !open && closeRealizeDialog()}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {realizeDialog.cheques.length > 1
+                ? `Realize ${realizeDialog.cheques.length} cheques`
+                : 'Realize cheque'}
+            </DialogTitle>
+            <DialogDescription>
+              {realizeDialog.cheques.length === 1
+                ? `Cheque #${realizeDialog.cheques[0].ChequeNumber} for ${realizeDialog.cheques[0].CustomerName} — ${formatCurrency(realizeDialog.cheques[0].Amount)}.`
+                : `Total ${formatCurrency(sumChequeAmounts(realizeDialog.cheques))}.`}{' '}
+              Enter the date the bank actually realized it. The cashbook uses this date.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            {realizeDialog.cheques.length > 1 && (
+              <div className="max-h-40 overflow-y-auto rounded-md border text-sm">
+                {realizeDialog.cheques.map((cheque) => (
+                  <div key={cheque.ChequePaymentID} className="flex justify-between gap-2 px-3 py-1.5 border-b last:border-b-0">
+                    <span>
+                      #{cheque.ChequeNumber} · {cheque.CustomerName}
+                      {cheque.DepositBankAccountName ? ` · ${cheque.DepositBankAccountName}` : ''}
+                    </span>
+                    <span className="tabular-nums">{formatCurrency(cheque.Amount)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div>
+              <Label htmlFor="realized-date">Realized date</Label>
+              <Input
+                id="realized-date"
+                type="date"
+                value={realizeDialog.realizedDate}
+                max={format(new Date(), 'yyyy-MM-dd')}
+                onChange={(e) =>
+                  setRealizeDialog((prev) => ({ ...prev, realizedDate: e.target.value }))
+                }
+              />
+            </div>
+          </div>
+          <DialogFooter className="mt-4 gap-2">
+            <Button variant="outline" onClick={closeRealizeDialog} disabled={chequeActionBusy}>
+              Cancel
+            </Button>
+            <Button
+              onClick={handleRealizeCheques}
+              disabled={!realizeDialog.realizedDate || chequeActionBusy}
+            >
+              {chequeActionBusy
+                ? 'Saving...'
+                : realizeDialog.cheques.length > 1
+                  ? `Realize ${realizeDialog.cheques.length} cheques`
+                  : 'Realize'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1964,4 +2261,4 @@ const PaymentManagement = () => {
   );
 };
 
-export default PaymentManagement;
+export default PaymentManagement;

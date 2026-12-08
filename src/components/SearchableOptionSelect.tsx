@@ -20,6 +20,7 @@ interface SearchableOptionSelectProps {
   emptyText?: string;
   disabled?: boolean;
   className?: string;
+  triggerClassName?: string;
 }
 
 export function SearchableOptionSelect({
@@ -31,6 +32,7 @@ export function SearchableOptionSelect({
   emptyText = "No options found",
   disabled = false,
   className,
+  triggerClassName,
 }: SearchableOptionSelectProps) {
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -110,7 +112,7 @@ export function SearchableOptionSelect({
         role="combobox"
         aria-expanded={open}
         disabled={disabled}
-        className="w-full justify-between font-normal"
+        className={cn("w-full justify-between font-normal", triggerClassName)}
         onClick={() => {
           if (disabled) return;
           setOpen((prev) => {

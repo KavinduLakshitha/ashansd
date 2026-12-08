@@ -25,13 +25,15 @@ import {
 import { Line, Bar } from 'react-chartjs-2';
 import axios from '@/lib/api/axios';
 import { useAuth } from '../auth/auth-context';     
-import { AlertCircle, Calendar as CalendarIcon } from 'lucide-react';
+import { AlertCircle, Calendar as CalendarIcon, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Skeleton } from '@/components/ui/skeleton';
 import { isAxiosError } from 'axios';
 import { TooltipItem } from 'chart.js';
 import { formatMetricTons } from '@/lib/formatMetricTons';
 import CalendarNotesWidget from '@/components/CalendarNotesWidget';
+import AccountBalanceCard from '@/components/AccountBalanceCard';
+import { Button } from '@/components/ui/button';
 import { format } from 'date-fns';
 
 // Register ChartJS components
@@ -160,7 +162,8 @@ export default function SalesDashboard() {
   const [activeTab, setActiveTab] = useState<ChartType>('line');
   const [overviewMode, setOverviewMode] = useState<'sales' | 'purchases'>('sales');
   const [totalOutstandingCredit, setTotalOutstandingCredit] = useState<number | null>(null);
-  const [bankBalance, setBankBalance] = useState<number | null>(null);
+  // Calendar panel on the right can be hidden; the sales trend then uses the full width.
+  const [calendarHidden, setCalendarHidden] = useState<boolean>(false);
   
   const currentDate = new Date();
   const [selectedMonth, setSelectedMonth] = useState<number>(currentDate.getMonth());
@@ -289,25 +292,28 @@ export default function SalesDashboard() {
   }, [user?.currentBusinessLine]);
 
   useEffect(() => {
-    const fetchBankBalance = async () => {
-      if (!user?.currentBusinessLine) {
-        setBankBalance(null);
-        return;
+    // Read the saved choice after mount (localStorage is not available on the server).
+    try {
+      if (window.localStorage.getItem('dashboard-calendar-hidden') === '1') {
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setCalendarHidden(true);
       }
+    } catch {
+      // Storage blocked — keep the calendar visible.
+    }
+  }, []);
 
+  const toggleCalendar = () => {
+    setCalendarHidden((prev) => {
+      const next = !prev;
       try {
-        const response = await axios.get('/cashbook/balances', {
-          params: { businessLineId: user.currentBusinessLine },
-        });
-        setBankBalance(Number(response.data.bankBalance || 0));
-      } catch (err) {
-        console.error('Error fetching bank balance:', err);
-        setBankBalance(null);
+        window.localStorage.setItem('dashboard-calendar-hidden', next ? '1' : '0');
+      } catch {
+        // Storage blocked — choice won't be remembered.
       }
-    };
-
-    fetchBankBalance();
-  }, [user?.currentBusinessLine]);
+      return next;
+    });
+  };
 
   const totalSales = groupedData.reduce((sum, period) => sum + period.totalAmount, 0);
   const totalOrders = groupedData.reduce((sum, period) => sum + period.orderCount, 0);
@@ -420,7 +426,11 @@ export default function SalesDashboard() {
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(240px,280px)] gap-4 min-h-0 xl:h-[calc(100dvh-3.5rem)]">
+    <div
+      className={`grid grid-cols-1 gap-4 min-h-0 xl:h-[calc(100dvh-3.5rem)] ${
+        calendarHidden ? '' : 'xl:grid-cols-[minmax(0,1fr)_minmax(240px,280px)]'
+      }`}
+    >
       <Card className="shadow-md flex flex-col min-w-0 min-h-0 overflow-auto">
       <CardHeader className="p-4 sm:p-6">
         <div className="flex flex-col gap-3 lg:flex-row lg:justify-between lg:items-start">
@@ -431,6 +441,19 @@ export default function SalesDashboard() {
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={toggleCalendar}
+              title={calendarHidden ? 'Show the calendar panel' : 'Hide the calendar panel'}
+            >
+              {calendarHidden ? (
+                <PanelRightOpen className="h-4 w-4 mr-1" />
+              ) : (
+                <PanelRightClose className="h-4 w-4 mr-1" />
+              )}
+              {calendarHidden ? 'Show calendar' : 'Hide calendar'}
+            </Button>
             <Select value={overviewMode} onValueChange={(value) => setOverviewMode(value as 'sales' | 'purchases')}>
               <SelectTrigger className="w-[120px] sm:w-[140px]">
                 <SelectValue />
@@ -509,11 +532,7 @@ export default function SalesDashboard() {
                 value={formatCurrency(totalOutstandingCredit ?? 0)}
                 isLoading={totalOutstandingCredit === null}
               />
-              <StatCard
-                label="Bank Balance"
-                value={formatCurrency(bankBalance ?? 0)}
-                isLoading={bankBalance === null}
-              />
+              <AccountBalanceCard businessLineId={user?.currentBusinessLine} />
             </div>
 
             <Tabs defaultValue="line" value={activeTab} onValueChange={(value) => setActiveTab(value as ChartType)} className="flex-1 flex flex-col min-w-0">
@@ -561,9 +580,11 @@ export default function SalesDashboard() {
       </CardContent>
     </Card>
 
-      <div className="min-h-[420px] xl:min-h-0 xl:h-full xl:max-w-[280px] min-w-0 overflow-hidden">
-        <CalendarNotesWidget />
-      </div>
+      {!calendarHidden && (
+        <div className="min-h-[420px] xl:min-h-0 xl:h-full xl:max-w-[280px] min-w-0 overflow-hidden">
+          <CalendarNotesWidget />
+        </div>
+      )}
     </div>
   );
-}
+}

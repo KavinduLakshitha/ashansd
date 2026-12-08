@@ -28,6 +28,7 @@ import { AxiosError } from 'axios';
 import { toast } from '@/hooks/use-toast';
 import { Customer } from '@/types/customer';
 import DialogCustomerSelect from './DialogCustomerSelect';
+import CashBookSelect from '@/components/CashBookSelect';
 
 interface Credit {
   CreditPaymentID: string | number;
@@ -154,6 +155,7 @@ const CustomCreditSettlementDialog: React.FC<CustomCreditSettlementDialogProps> 
   const [cheques, setCheques] = useState<ChequeEntry[]>([createEmptyCheque()]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>("");
+  const [selectedCashBookId, setSelectedCashBookId] = useState<string>("");
   const [loadingBankAccounts, setLoadingBankAccounts] = useState(false);
   const chequeDetails = cheques[0] ?? createEmptyCheque();
   const setChequeDetails = (updater: ChequeEntry | ((prev: ChequeEntry) => ChequeEntry)) => {
@@ -677,8 +679,12 @@ const CustomCreditSettlementDialog: React.FC<CustomCreditSettlementDialogProps> 
           bank: cheque.bank,
           realizeDate: cheque.realizeDate,
           chequeStage: cheque.chequeStage,
+          receivedDate: paymentDate,
           amount: parseFloat(cheque.amount),
         })),
+      }),
+      ...(paymentMethod === 'CASH' && selectedCashBookId && {
+        cashBookId: Number(selectedCashBookId),
       }),
       ...(paymentMethod === 'BANK_TRANSFER' && {
         bankAccountId: Number(selectedBankAccountId),
@@ -849,6 +855,14 @@ const CustomCreditSettlementDialog: React.FC<CustomCreditSettlementDialogProps> 
               />
             </div>
           </div>
+
+        {paymentMethod === 'CASH' && (
+          <CashBookSelect
+            value={selectedCashBookId}
+            onChange={setSelectedCashBookId}
+            className="w-full mt-2"
+          />
+        )}
 
         {paymentMethod === 'BANK_TRANSFER' && (
           <div className="space-y-3 border p-3 rounded">
@@ -1438,4 +1452,4 @@ const CustomCreditSettlementDialog: React.FC<CustomCreditSettlementDialogProps> 
   );
 };
 
-export default CustomCreditSettlementDialog;
+export default CustomCreditSettlementDialog;

@@ -52,7 +52,11 @@ const PurchasePaymentDetails: React.FC<PurchasePaymentDetailsProps> = ({
   const [bankAmount, setBankAmount] = useState<number | ''>(0);
   const [bankAccountId, setBankAccountId] = useState('');
   const [dueDate, setDueDate] = useState<Date | null>(null);
+  // Cash/bank may be paid on a different day than the invoice (e.g. cash
+  // deposited to the supplier in advance). Empty = same as invoice date.
+  const [paymentDate, setPaymentDate] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const hasCashOrBank = (Number(cashAmount) || 0) > 0 || (Number(bankAmount) || 0) > 0;
   const { toast } = useToast();
 
   // Calculate payment suggestions
@@ -101,6 +105,7 @@ const PurchasePaymentDetails: React.FC<PurchasePaymentDetailsProps> = ({
     setBankAccountId('');
     setCreditAmount(0);
     setDueDate(null);
+    setPaymentDate('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -144,6 +149,7 @@ const PurchasePaymentDetails: React.FC<PurchasePaymentDetailsProps> = ({
         invoiceNumber,
         invoiceDate: formattedInvoiceDate,
         cashAmount: Number(cashAmount) || 0,
+        paymentDate: hasCashOrBank && paymentDate ? paymentDate : undefined,
         bankPayment: (Number(bankAmount) || 0) > 0
           ? { amount: Number(bankAmount), bankAccountId: Number(bankAccountId) }
           : null,
@@ -246,6 +252,24 @@ const PurchasePaymentDetails: React.FC<PurchasePaymentDetailsProps> = ({
           />
           <div></div>
 
+          <Label className="text-xs" htmlFor="purchase-payment-date">Cash / Bank Payment Date</Label>
+          <div className="flex flex-col gap-1">
+            <Input
+              id="purchase-payment-date"
+              type="date"
+              value={paymentDate}
+              className="w-[240px]"
+              onChange={(e) => setPaymentDate(e.target.value)}
+              disabled={isSubmitting || !hasCashOrBank}
+            />
+            <span className="text-[11px] text-muted-foreground">
+              {paymentDate
+                ? 'Cash Book / Bank will show this date, not the invoice date.'
+                : 'Leave empty if paid on the invoice date.'}
+            </span>
+          </div>
+          <div></div>
+
           <Label className="text-xs">Credit Amount</Label>
           <div className="relative">
             <Input
@@ -324,4 +348,4 @@ const PurchasePaymentDetails: React.FC<PurchasePaymentDetailsProps> = ({
   );
 };
 
-export default PurchasePaymentDetails;
+export default PurchasePaymentDetails;

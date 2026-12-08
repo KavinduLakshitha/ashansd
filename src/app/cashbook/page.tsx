@@ -1,10 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { addDays, format } from "date-fns";
 import { DateRange } from "react-day-picker";
 import { useRouter } from "next/navigation";
-import { ArrowLeftRight, Download, Eraser, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Eraser,
+  Pencil,
+  Plus,
+  Tags,
+  Trash2,
+  Wallet,
+} from "lucide-react";
 import * as XLSX from "xlsx";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -48,6 +59,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { DatePickerWithRange } from "@/components/DateRange";
 import { DatePicker } from "@/components/ui/date-picker";
 import { SearchableOptionSelect } from "@/components/SearchableOptionSelect";
+import CashBooksDialog, { CashBook } from "@/components/CashBooksDialog";
+import ManageCategoriesDialog from "@/components/ManageCategoriesDialog";
 import { useAuth } from "@/app/auth/auth-context";
 import { useToast } from "@/hooks/use-toast";
 import api from "@/lib/api/axios";
@@ -74,6 +87,10 @@ interface CashbookEntry {
   AccountType: "CASH" | "BANK";
   BankAccountID?: number | null;
   BankAccountName?: string | null;
+  CashBookID?: number | null;
+  CashBookName?: string | null;
+  PaymentGroupID?: string | null;
+  ReconStatus?: "PENDING" | "RECONCILED" | null;
   CreatedBy?: number | null;
   CreatedByName?: string | null;
   CreatedAt?: string | null;
@@ -83,6 +100,7 @@ interface CashbookEntry {
 
 interface ExpenseCategory {
   ExpenseCategoryID: number;
+  Kind?: "EXPENSE" | "INCOME";
   Name: string;
   ParentCategoryID?: number | null;
   ParentName?: string | null;
@@ -100,14 +118,72 @@ interface BankAccount {
   IsActive: number | boolean;
 }
 
+interface AccountBalance {
+  type: "CASH" | "BANK";
+  id: number;
+  name: string;
+  balance: number;
+  isDefault?: boolean;
+}
+
 interface CashbookSummary {
   totalIn: number;
   totalOut: number;
   net: number;
   cashBalance: number;
   bankBalance: number;
+  accounts?: AccountBalance[];
   entryCount: number;
 }
+
+// One row in the table: a single entry, or several bills paid by one payment.
+type CashbookRow =
+  | { kind: "entry"; entry: CashbookEntry }
+  | { kind: "group"; key: string; entries: CashbookEntry[]; total: number };
+
+type TransferType = "CASH_TO_BANK" | "BANK_TO_BANK" | "BANK_TO_CASH" | "CASH_TO_CASH";
+
+const accountDisplay = (entry: CashbookEntry) => {
+  if (entry.AccountType === "BANK") {
+    return entry.BankAccountName ? `Bank — ${entry.BankAccountName}` : "Bank";
+  }
+  return entry.CashBookName ? `Cash — ${entry.CashBookName}` : "Cash";
+};
+
+// "Credit settled (cash) — INV-1 (Sadagiriya Bakery)" -> "Sadagiriya Bakery"
+const customerFromDescription = (description?: string | null) => {
+  const match = description?.match(/\(([^()]*)\)\s*$/);
+  return match ? match[1] : "";
+};
+
+const groupCashbookRows = (entries: CashbookEntry[]): CashbookRow[] => {
+  const rows: CashbookRow[] = [];
+  const groups = new Map<string, Extract<CashbookRow, { kind: "group" }>>();
+
+  for (const entry of entries) {
+    const key = entry.PaymentGroupID;
+    if (!key) {
+      rows.push({ kind: "entry", entry });
+      continue;
+    }
+    const existing = groups.get(key);
+    if (existing) {
+      existing.entries.push(entry);
+      existing.total += Number(entry.Amount);
+      continue;
+    }
+    const group = { kind: "group" as const, key, entries: [entry], total: Number(entry.Amount) };
+    groups.set(key, group);
+    rows.push(group);
+  }
+
+  // A group with one bill is just a normal row.
+  return rows.map((row) =>
+    row.kind === "group" && row.entries.length === 1
+      ? { kind: "entry" as const, entry: row.entries[0] }
+      : row
+  );
+};
 
 const CREATE_NEW_CATEGORY = "__create_new__";
 const CREATE_NEW_BANK_ACCOUNT = "__create_new_bank__";
@@ -173,7 +249,14 @@ export default function CashbookPage() {
   const [entries, setEntries] = useState<CashbookEntry[]>([]);
   const [summary, setSummary] = useState<CashbookSummary | null>(null);
   const [expenseCategories, setExpenseCategories] = useState<ExpenseCategory[]>([]);
+  const [incomeCategories, setIncomeCategories] = useState<ExpenseCategory[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [cashBooks, setCashBooks] = useState<CashBook[]>([]);
+  const [cashBookFilter, setCashBookFilter] = useState<string>("all");
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const [cashBooksOpen, setCashBooksOpen] = useState(false);
+  const [categoriesOpen, setCategoriesOpen] = useState(false);
+  const [newCategoryKind, setNewCategoryKind] = useState<"EXPENSE" | "INCOME">("EXPENSE");
   const [loading, setLoading] = useState(true);
   const [directionFilter, setDirectionFilter] = useState<string>("all");
   const [accountFilter, setAccountFilter] = useState<string>("all");
@@ -240,16 +323,19 @@ export default function CashbookPage() {
     direction: "IN" as "IN" | "OUT",
     accountType: "CASH" as "CASH" | "BANK",
     bankAccountId: "",
+    cashBookId: "",
     defaultExpenseCategoryId: "",
     lines: createEmptyLines(INITIAL_ENTRY_LINES) as ManualEntryLine[],
   });
 
   const [transferForm, setTransferForm] = useState({
     entryDate: format(new Date(), "yyyy-MM-dd"),
-    transferType: "CASH_TO_BANK" as "CASH_TO_BANK" | "BANK_TO_BANK" | "BANK_TO_CASH",
+    transferType: "CASH_TO_BANK" as TransferType,
     amount: "",
     fromBankAccountId: "",
     toBankAccountId: "",
+    fromCashBookId: "",
+    toCashBookId: "",
     description: "",
   });
 
@@ -268,6 +354,30 @@ export default function CashbookPage() {
     });
     const data: ExpenseCategory[] = response.data.data || [];
     setExpenseCategories(data);
+    return data;
+  }, [getBusinessLineID]);
+
+  const fetchIncomeCategories = useCallback(async () => {
+    const businessLineId = getBusinessLineID();
+    if (!businessLineId) return [];
+
+    const response = await api.get("/cashbook/expense-categories", {
+      params: { businessLineId, kind: "INCOME" },
+    });
+    const data: ExpenseCategory[] = response.data.data || [];
+    setIncomeCategories(data);
+    return data;
+  }, [getBusinessLineID]);
+
+  const fetchCashBooks = useCallback(async () => {
+    const businessLineId = getBusinessLineID();
+    if (!businessLineId) return [];
+
+    const response = await api.get("/cashbook/cash-books", {
+      params: { businessLineId },
+    });
+    const data: CashBook[] = response.data.data || [];
+    setCashBooks(data);
     return data;
   }, [getBusinessLineID]);
 
@@ -299,20 +409,29 @@ export default function CashbookPage() {
       if (directionFilter !== "all") params.direction = directionFilter;
       if (accountFilter !== "all") params.accountType = accountFilter;
       if (bankAccountFilter !== "all") params.bankAccountId = bankAccountFilter;
+      if (cashBookFilter !== "all") params.cashBookId = cashBookFilter;
       if (expenseCategoryFilter !== "all") params.expenseCategoryId = expenseCategoryFilter;
       if (search.trim()) params.search = search.trim();
 
+      // Balance cards follow the account filter: pick one bank account or one
+      // cash book and that card shows only its balance.
+      const summaryParams: Record<string, string | number | undefined> = {
+        businessLineId,
+        startDate: params.startDate,
+        endDate: params.endDate,
+      };
+      if (bankAccountFilter !== "all" || cashBookFilter !== "all") {
+        if (bankAccountFilter !== "all") summaryParams.bankAccountIds = bankAccountFilter;
+        if (cashBookFilter !== "all") summaryParams.cashBookIds = cashBookFilter;
+      }
+
       const [entriesRes, summaryRes] = await Promise.all([
         api.get("/cashbook", { params }),
-        api.get("/cashbook/summary", {
-          params: {
-            businessLineId,
-            startDate: params.startDate,
-            endDate: params.endDate,
-          },
-        }),
+        api.get("/cashbook/summary", { params: summaryParams }),
         fetchExpenseCategories(),
+        fetchIncomeCategories(),
         fetchBankAccounts(),
+        fetchCashBooks(),
       ]);
 
       setEntries(entriesRes.data.data || []);
@@ -335,11 +454,14 @@ export default function CashbookPage() {
     directionFilter,
     accountFilter,
     bankAccountFilter,
+    cashBookFilter,
     expenseCategoryFilter,
     search,
     toast,
     fetchExpenseCategories,
+    fetchIncomeCategories,
     fetchBankAccounts,
+    fetchCashBooks,
   ]);
 
   useEffect(() => {
@@ -354,6 +476,7 @@ export default function CashbookPage() {
       direction,
       accountType: "CASH",
       bankAccountId: "",
+      cashBookId: cashBookFilter !== "all" ? cashBookFilter : "",
       defaultExpenseCategoryId: "",
       lines: createEmptyLines(INITIAL_ENTRY_LINES),
     });
@@ -368,6 +491,8 @@ export default function CashbookPage() {
       amount: "",
       fromBankAccountId: "",
       toBankAccountId: "",
+      fromCashBookId: "",
+      toCashBookId: "",
       description: "",
     });
     setTransferOpen(true);
@@ -505,6 +630,7 @@ export default function CashbookPage() {
 
   const handleDefaultExpenseCategorySelect = (value: string) => {
     if (value === CREATE_NEW_CATEGORY) {
+      setNewCategoryKind(form.direction === "IN" ? "INCOME" : "EXPENSE");
       setCategoryLineId(DEFAULT_CATEGORY_TARGET);
       setNewCategoryName("");
       setNewCategoryParentId("");
@@ -516,6 +642,7 @@ export default function CashbookPage() {
 
   const handleExpenseCategorySelect = (lineId: string, value: string) => {
     if (value === CREATE_NEW_CATEGORY) {
+      setNewCategoryKind(form.direction === "IN" ? "INCOME" : "EXPENSE");
       setCategoryLineId(lineId);
       setNewCategoryName("");
       setNewCategoryParentId(form.defaultExpenseCategoryId || "");
@@ -552,12 +679,17 @@ export default function CashbookPage() {
       const response = await api.post("/cashbook/expense-categories", {
         businessLineId,
         name,
+        kind: newCategoryKind,
         parentCategoryId: newCategoryParentId
           ? Number(newCategoryParentId)
           : undefined,
       });
       const created: ExpenseCategory = response.data.data;
-      await fetchExpenseCategories();
+      if (newCategoryKind === "INCOME") {
+        await fetchIncomeCategories();
+      } else {
+        await fetchExpenseCategories();
+      }
       const createdId = String(created.ExpenseCategoryID);
       if (categoryLineId === DEFAULT_CATEGORY_TARGET) {
         setForm((prev) => ({ ...prev, defaultExpenseCategoryId: createdId }));
@@ -817,12 +949,14 @@ export default function CashbookPage() {
         accountType: form.accountType,
         bankAccountId:
           form.accountType === "BANK" ? Number(form.bankAccountId) : undefined,
+        cashBookId:
+          form.accountType === "CASH" && form.cashBookId ? Number(form.cashBookId) : undefined,
         entries: activeLines.map((line) => ({
           amount: line.amount,
           description: line.description || undefined,
           category: form.direction === "IN" ? "MANUAL_INCOME" : "MANUAL_EXPENSE",
-          expenseCategoryId:
-            form.direction === "OUT" ? Number(line.expenseCategoryId) : undefined,
+          // Expense: required. Income: optional category.
+          expenseCategoryId: line.expenseCategoryId ? Number(line.expenseCategoryId) : undefined,
         })),
       });
       const count = Number(response.data.count || activeLines.length);
@@ -851,6 +985,11 @@ export default function CashbookPage() {
     const businessLineId = getBusinessLineID();
     if (!businessLineId) return;
 
+    const { transferType } = transferForm;
+    const fromIsBank = transferType === "BANK_TO_BANK" || transferType === "BANK_TO_CASH";
+    const toIsBank = transferType === "BANK_TO_BANK" || transferType === "CASH_TO_BANK";
+    const hasMultipleCashBooks = cashBooks.length > 1;
+
     const amount = parseFloat(transferForm.amount);
     if (!transferForm.entryDate || !(amount > 0)) {
       toast({
@@ -861,33 +1000,38 @@ export default function CashbookPage() {
       return;
     }
 
-    if (transferForm.transferType !== "BANK_TO_CASH" && !transferForm.toBankAccountId) {
-      toast({
-        title: "Destination required",
-        description: "Select the destination bank account.",
-        variant: "destructive",
-      });
+    const fail = (title: string, description: string) => {
+      toast({ title, description, variant: "destructive" });
+    };
+
+    if (toIsBank && !transferForm.toBankAccountId) {
+      fail("Destination required", "Select the destination bank account.");
       return;
     }
-
-    if (transferForm.transferType !== "CASH_TO_BANK") {
-      if (!transferForm.fromBankAccountId) {
-        toast({
-          title: "Source required",
-          description: "Select the source bank account.",
-          variant: "destructive",
-        });
+    if (fromIsBank && !transferForm.fromBankAccountId) {
+      fail("Source required", "Select the source bank account.");
+      return;
+    }
+    if (transferType === "BANK_TO_BANK" && transferForm.fromBankAccountId === transferForm.toBankAccountId) {
+      fail("Invalid accounts", "Source and destination bank accounts must be different.");
+      return;
+    }
+    if (transferType === "CASH_TO_CASH") {
+      if (!transferForm.fromCashBookId || !transferForm.toCashBookId) {
+        fail("Cash books required", "Select both the source and destination cash books.");
         return;
       }
-      if (
-        transferForm.transferType === "BANK_TO_BANK" &&
-        transferForm.fromBankAccountId === transferForm.toBankAccountId
-      ) {
-        toast({
-          title: "Invalid accounts",
-          description: "Source and destination bank accounts must be different.",
-          variant: "destructive",
-        });
+      if (transferForm.fromCashBookId === transferForm.toCashBookId) {
+        fail("Invalid cash books", "Source and destination cash books must be different.");
+        return;
+      }
+    } else if (hasMultipleCashBooks) {
+      if (!fromIsBank && !transferForm.fromCashBookId) {
+        fail("Cash book required", "Select the cash book the money comes from.");
+        return;
+      }
+      if (!toIsBank && !transferForm.toCashBookId) {
+        fail("Cash book required", "Select the cash book the money goes to.");
         return;
       }
     }
@@ -898,25 +1042,25 @@ export default function CashbookPage() {
         businessLineId,
         entryDate: transferForm.entryDate,
         amount,
-        transferType: transferForm.transferType,
-        fromBankAccountId:
-          transferForm.transferType !== "CASH_TO_BANK"
-            ? Number(transferForm.fromBankAccountId)
-            : undefined,
-        toBankAccountId:
-          transferForm.transferType !== "BANK_TO_CASH"
-            ? Number(transferForm.toBankAccountId)
-            : undefined,
+        transferType,
+        fromBankAccountId: fromIsBank ? Number(transferForm.fromBankAccountId) : undefined,
+        toBankAccountId: toIsBank ? Number(transferForm.toBankAccountId) : undefined,
+        fromCashBookId:
+          !fromIsBank && transferForm.fromCashBookId ? Number(transferForm.fromCashBookId) : undefined,
+        toCashBookId:
+          !toIsBank && transferForm.toCashBookId ? Number(transferForm.toCashBookId) : undefined,
         description: transferForm.description || undefined,
       });
       toast({
         title: "Transfer recorded",
         description:
-          transferForm.transferType === "CASH_TO_BANK"
+          transferType === "CASH_TO_BANK"
             ? "Cash moved to bank account."
-            : transferForm.transferType === "BANK_TO_CASH"
+            : transferType === "BANK_TO_CASH"
               ? "Bank funds moved to cash."
-              : "Funds moved between bank accounts.",
+              : transferType === "CASH_TO_CASH"
+                ? "Cash moved between cash books."
+                : "Funds moved between bank accounts.",
       });
       setTransferOpen(false);
       await fetchData();
@@ -1201,8 +1345,51 @@ export default function CashbookPage() {
     entry.Category === "TRANSFER_OUT" ||
     entry.Category === "TRANSFER_IN";
 
-  const rootExpenseCategories = expenseCategories.filter((cat) => !cat.ParentCategoryID);
+  const rootExpenseCategories = (newCategoryKind === "INCOME" ? incomeCategories : expenseCategories)
+    .filter((cat) => !cat.ParentCategoryID);
   const hasSavableManualEntry = form.lines.some((line) => Number(line.amount) > 0);
+
+  const gridCategories = form.direction === "IN" ? incomeCategories : expenseCategories;
+  const categoryOptions = [
+    ...gridCategories.map((cat) => ({
+      value: String(cat.ExpenseCategoryID),
+      label: formatExpenseCategoryOption(cat),
+    })),
+    {
+      value: CREATE_NEW_CATEGORY,
+      label: `+ Create new ${form.direction === "IN" ? "income" : "expense"} category`,
+    },
+  ];
+  const formTotal = form.lines.reduce((sum, line) => {
+    const value = parseFloat(line.amount);
+    return sum + (value > 0 ? value : 0);
+  }, 0);
+  const formFilledRows = form.lines.filter((line) => parseFloat(line.amount) > 0).length;
+
+  const tableRows = groupCashbookRows(entries);
+
+  const selectedBankName =
+    bankAccountFilter !== "all"
+      ? bankAccounts.find((a) => String(a.BankAccountID) === bankAccountFilter)?.Name
+      : null;
+  const selectedCashBookName =
+    cashBookFilter !== "all"
+      ? cashBooks.find((b) => String(b.CashBookID) === cashBookFilter)?.Name
+      : null;
+  const cashBookBalances: Record<number, number> = Object.fromEntries(
+    (summary?.accounts || [])
+      .filter((a) => a.type === "CASH")
+      .map((a) => [a.id, a.balance])
+  );
+
+  const toggleGroup = (key: string) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const isTransferEntry = (entry: CashbookEntry | null) =>
     !!entry &&
@@ -1233,6 +1420,14 @@ export default function CashbookPage() {
             )}
             <Button variant="outline" size="sm" onClick={openManageBanksDialog}>
               Bank Accounts
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setCashBooksOpen(true)}>
+              <Wallet className="h-4 w-4 mr-1" />
+              Cash Books
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setCategoriesOpen(true)}>
+              <Tags className="h-4 w-4 mr-1" />
+              Categories
             </Button>
             <Button variant="outline" size="sm" onClick={openTransferDialog}>
               <ArrowLeftRight className="h-4 w-4 mr-1" />
@@ -1272,7 +1467,9 @@ export default function CashbookPage() {
             </Card>
             <Card>
               <CardContent className="pt-6">
-                <div className="text-sm text-muted-foreground">Cash Balance</div>
+                <div className="text-sm text-muted-foreground">
+                  Cash Balance{selectedCashBookName ? ` — ${selectedCashBookName}` : cashBooks.length > 1 ? " (all cash books)" : ""}
+                </div>
                 {loading || !summary ? (
                   <Skeleton className="h-7 w-28 mt-1" />
                 ) : (
@@ -1282,7 +1479,9 @@ export default function CashbookPage() {
             </Card>
             <Card>
               <CardContent className="pt-6">
-                <div className="text-sm text-muted-foreground">Bank Balance</div>
+                <div className="text-sm text-muted-foreground">
+                  Bank Balance{selectedBankName ? ` — ${selectedBankName}` : bankAccounts.length > 1 ? " (all accounts)" : ""}
+                </div>
                 {loading || !summary ? (
                   <Skeleton className="h-7 w-28 mt-1" />
                 ) : (
@@ -1331,6 +1530,7 @@ export default function CashbookPage() {
               onValueChange={(value) => {
                 setAccountFilter(value);
                 if (value !== "BANK") setBankAccountFilter("all");
+                if (value !== "CASH") setCashBookFilter("all");
               }}
             >
               <SelectTrigger className="w-[140px]">
@@ -1342,8 +1542,30 @@ export default function CashbookPage() {
                 <SelectItem value="BANK">Bank</SelectItem>
               </SelectContent>
             </Select>
+            {accountFilter === "CASH" && cashBooks.length > 1 && (
+              <Select value={cashBookFilter} onValueChange={setCashBookFilter}>
+                <SelectTrigger className="w-[180px]">
+                  <SelectValue placeholder="Cash book" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All cash books</SelectItem>
+                  {cashBooks.map((book) => (
+                    <SelectItem key={book.CashBookID} value={String(book.CashBookID)}>
+                      {book.Name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
             {(accountFilter === "BANK" || accountFilter === "all") && bankAccounts.length > 0 && (
-              <Select value={bankAccountFilter} onValueChange={setBankAccountFilter}>
+              <Select
+                value={bankAccountFilter}
+                onValueChange={(value) => {
+                  setBankAccountFilter(value);
+                  // Picking a bank account means "show this account".
+                  if (value !== "all" && accountFilter === "all") setAccountFilter("BANK");
+                }}
+              >
                 <SelectTrigger className="w-[180px]">
                   <SelectValue placeholder="Bank account" />
                 </SelectTrigger>
@@ -1365,10 +1587,15 @@ export default function CashbookPage() {
                 <SelectValue placeholder="Expense category" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All expense categories</SelectItem>
+                <SelectItem value="all">All categories</SelectItem>
                 {expenseCategories.map((cat) => (
                   <SelectItem key={cat.ExpenseCategoryID} value={String(cat.ExpenseCategoryID)}>
                     {cat.ParentCategoryID ? `↳ ${cat.Name}` : cat.Name}
+                  </SelectItem>
+                ))}
+                {incomeCategories.map((cat) => (
+                  <SelectItem key={cat.ExpenseCategoryID} value={String(cat.ExpenseCategoryID)}>
+                    {cat.ParentCategoryID ? `↳ ${cat.Name}` : cat.Name} (income)
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -1388,7 +1615,7 @@ export default function CashbookPage() {
                   <TableHead className="font-bold text-black">Date</TableHead>
                   <TableHead className="font-bold text-black">Direction</TableHead>
                   <TableHead className="font-bold text-black">Type</TableHead>
-                  <TableHead className="font-bold text-black">Expense Category</TableHead>
+                  <TableHead className="font-bold text-black">Category</TableHead>
                   <TableHead className="font-bold text-black">Account</TableHead>
                   <TableHead className="font-bold text-black">Description</TableHead>
                   <TableHead className="font-bold text-black text-right">Amount</TableHead>
@@ -1411,7 +1638,71 @@ export default function CashbookPage() {
                     </TableCell>
                   </TableRow>
                 ) : (
-                  entries.map((entry) => (
+                  tableRows.map((row) => {
+                    if (row.kind === "group") {
+                      const first = row.entries[0];
+                      const expanded = expandedGroups.has(row.key);
+                      const customer = customerFromDescription(first.Description);
+                      return (
+                        <Fragment key={`group-${row.key}`}>
+                          <TableRow
+                            className="cursor-pointer hover:bg-muted/40"
+                            onClick={() => toggleGroup(row.key)}
+                          >
+                            <TableCell>{format(new Date(first.EntryDate), "yyyy-MM-dd")}</TableCell>
+                            <TableCell>
+                              <Badge variant={first.Direction === "IN" ? "default" : "secondary"}>
+                                {first.Direction}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>{categoryLabel(first.Category)}</TableCell>
+                            <TableCell>—</TableCell>
+                            <TableCell>{accountDisplay(first)}</TableCell>
+                            <TableCell>
+                              <span className="inline-flex items-center gap-1">
+                                {expanded ? (
+                                  <ChevronDown className="h-4 w-4 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="h-4 w-4 shrink-0" />
+                                )}
+                                Payment{customer ? ` from ${customer}` : ""} · {row.entries.length} bills
+                              </span>
+                            </TableCell>
+                            <TableCell
+                              className={`text-right tabular-nums font-medium ${
+                                first.Direction === "IN" ? "text-green-700" : "text-red-600"
+                              }`}
+                            >
+                              {first.Direction === "IN" ? "+" : "−"}
+                              {formatCurrency(row.total)}
+                            </TableCell>
+                            <TableCell className="text-center">
+                              <span className="text-xs text-muted-foreground">Auto</span>
+                            </TableCell>
+                          </TableRow>
+                          {expanded &&
+                            row.entries.map((entry) => (
+                              <TableRow key={entry.EntryID} className="bg-muted/20 text-sm">
+                                <TableCell />
+                                <TableCell />
+                                <TableCell colSpan={3} className="text-muted-foreground pl-6">
+                                  Bill
+                                </TableCell>
+                                <TableCell className="max-w-xs truncate">
+                                  {entry.Description || "—"}
+                                </TableCell>
+                                <TableCell className="text-right tabular-nums">
+                                  {formatCurrency(Number(entry.Amount))}
+                                </TableCell>
+                                <TableCell />
+                              </TableRow>
+                            ))}
+                        </Fragment>
+                      );
+                    }
+
+                    const entry = row.entry;
+                    return (
                     <TableRow key={entry.EntryID}>
                       <TableCell>{format(new Date(entry.EntryDate), "yyyy-MM-dd")}</TableCell>
                       <TableCell>
@@ -1421,13 +1712,7 @@ export default function CashbookPage() {
                       </TableCell>
                       <TableCell>{categoryLabel(entry.Category)}</TableCell>
                       <TableCell>{formatEntryExpenseCategory(entry)}</TableCell>
-                      <TableCell>
-                        {entry.AccountType === "BANK"
-                          ? entry.BankAccountName
-                            ? `Bank — ${entry.BankAccountName}`
-                            : "Bank"
-                          : "Cash"}
-                      </TableCell>
+                      <TableCell>{accountDisplay(entry)}</TableCell>
                       <TableCell className="max-w-xs truncate">
                         {entry.Description || "—"}
                       </TableCell>
@@ -1454,7 +1739,8 @@ export default function CashbookPage() {
                         )}
                       </TableCell>
                     </TableRow>
-                  ))
+                    );
+                  })
                 )}
               </TableBody>
             </Table>
@@ -1493,11 +1779,13 @@ export default function CashbookPage() {
                     setForm((prev) => ({
                       ...prev,
                       direction: value as "IN" | "OUT",
+                      // Income and expense have separate category lists.
                       defaultExpenseCategoryId:
-                        value === "IN" ? "" : prev.defaultExpenseCategoryId,
+                        value === prev.direction ? prev.defaultExpenseCategoryId : "",
                       lines: prev.lines.map((line) => ({
                         ...line,
-                        expenseCategoryId: value === "IN" ? "" : line.expenseCategoryId,
+                        expenseCategoryId:
+                          value === prev.direction ? line.expenseCategoryId : "",
                       })),
                     }))
                   }
@@ -1520,6 +1808,7 @@ export default function CashbookPage() {
                       ...prev,
                       accountType: value as "CASH" | "BANK",
                       bankAccountId: value === "CASH" ? "" : prev.bankAccountId,
+                      cashBookId: value === "BANK" ? "" : prev.cashBookId,
                     }))
                   }
                 >
@@ -1532,6 +1821,30 @@ export default function CashbookPage() {
                   </SelectContent>
                 </Select>
               </div>
+              {form.accountType === "CASH" && cashBooks.length > 1 && (
+                <div>
+                  <Label>Cash Book</Label>
+                  <Select
+                    value={
+                      form.cashBookId ||
+                      String(cashBooks.find((b) => Number(b.IsDefault))?.CashBookID ?? "") ||
+                      undefined
+                    }
+                    onValueChange={(value) => setForm((prev) => ({ ...prev, cashBookId: value }))}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select cash book" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {cashBooks.map((book) => (
+                        <SelectItem key={book.CashBookID} value={String(book.CashBookID)}>
+                          {book.Name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               {form.accountType === "BANK" && (
                 <div>
                   <Label>Bank Account</Label>
@@ -1563,49 +1876,32 @@ export default function CashbookPage() {
               )}
             </div>
 
-            {form.direction === "OUT" && (
-              <div className="rounded-md border bg-muted/20 p-3">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                  <div className="flex-1 min-w-0">
-                    <Label>Shared category (optional)</Label>
-                    <p className="text-xs text-muted-foreground mb-1.5">
-                      Use one category for every blank row. Override per row when needed.
-                    </p>
-                    <Select
-                      value={form.defaultExpenseCategoryId || undefined}
-                      onValueChange={handleDefaultExpenseCategorySelect}
-                    >
-                      <SelectTrigger>
-                        <SelectValue placeholder="Same category for all rows" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {expenseCategories.map((cat) => (
-                          <SelectItem
-                            key={cat.ExpenseCategoryID}
-                            value={String(cat.ExpenseCategoryID)}
-                          >
-                            {cat.ParentCategoryID
-                              ? `${cat.ParentName} › ${cat.Name}`
-                              : cat.Name}
-                          </SelectItem>
-                        ))}
-                        <SelectItem value={CREATE_NEW_CATEGORY}>
-                          + Create new category / subcategory
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={applyDefaultCategoryToAll}
-                    disabled={saving || !form.defaultExpenseCategoryId}
-                  >
-                    Apply to all rows
-                  </Button>
+            <div className="rounded-md border bg-muted/20 p-3">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                <div className="flex-1 min-w-0">
+                  <Label>Shared category {form.direction === "OUT" ? "(optional)" : "(optional for income)"}</Label>
+                  <p className="text-xs text-muted-foreground mb-1.5">
+                    Use one category for every blank row. Override per row when needed. Type to search.
+                  </p>
+                  <SearchableOptionSelect
+                    value={form.defaultExpenseCategoryId}
+                    onChange={handleDefaultExpenseCategorySelect}
+                    options={categoryOptions}
+                    placeholder="Same category for all rows"
+                    searchPlaceholder="Search categories…"
+                    emptyText="No matching category"
+                  />
                 </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={applyDefaultCategoryToAll}
+                  disabled={saving || !form.defaultExpenseCategoryId}
+                >
+                  Apply to all rows
+                </Button>
               </div>
-            )}
+            </div>
 
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -1617,14 +1913,22 @@ export default function CashbookPage() {
                 </span>
               </div>
 
-              <div className="rounded-md border overflow-x-auto">
-                <Table>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-primary/5 px-3 py-2">
+                <span className="text-sm text-muted-foreground">
+                  Total of {formFilledRows} {formFilledRows === 1 ? "row" : "rows"} — check it matches your sheet before saving
+                </span>
+                <span className="text-lg font-semibold tabular-nums">{formatCurrency(formTotal)}</span>
+              </div>
+
+              {/* Plain <table> (not <Table>) so the category search list is not clipped */}
+              <div className="rounded-md border">
+                <table className="w-full caption-bottom text-xs">
                   <TableHeader className="bg-muted/40">
                     <TableRow>
                       <TableHead className="w-10 text-center">#</TableHead>
-                      {form.direction === "OUT" && (
-                        <TableHead className="min-w-[200px]">Category</TableHead>
-                      )}
+                      <TableHead className="min-w-[220px]">
+                        Category{form.direction === "IN" ? " (optional)" : ""}
+                      </TableHead>
                       <TableHead className="min-w-[130px]">Amount (Rs.)</TableHead>
                       <TableHead className="min-w-[220px]">Description</TableHead>
                       <TableHead className="w-12 text-center" />
@@ -1636,45 +1940,23 @@ export default function CashbookPage() {
                         <TableCell className="text-center text-muted-foreground tabular-nums text-xs">
                           {index + 1}
                         </TableCell>
-                        {form.direction === "OUT" && (
-                          <TableCell className="p-1.5">
-                            <Select
-                              value={
-                                line.expenseCategoryId ||
-                                form.defaultExpenseCategoryId ||
-                                undefined
-                              }
-                              onValueChange={(value) =>
-                                handleExpenseCategorySelect(line.id, value)
-                              }
-                            >
-                              <SelectTrigger className="h-9 border-0 shadow-none bg-transparent focus:ring-1">
-                                <SelectValue
-                                  placeholder={
-                                    form.defaultExpenseCategoryId
-                                      ? "Using shared category"
-                                      : "Select category"
-                                  }
-                                />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {expenseCategories.map((cat) => (
-                                  <SelectItem
-                                    key={cat.ExpenseCategoryID}
-                                    value={String(cat.ExpenseCategoryID)}
-                                  >
-                                    {cat.ParentCategoryID
-                                      ? `${cat.ParentName} › ${cat.Name}`
-                                      : cat.Name}
-                                  </SelectItem>
-                                ))}
-                                <SelectItem value={CREATE_NEW_CATEGORY}>
-                                  + Create new category / subcategory
-                                </SelectItem>
-                              </SelectContent>
-                            </Select>
-                          </TableCell>
-                        )}
+                        <TableCell className="p-1.5">
+                          <SearchableOptionSelect
+                            value={line.expenseCategoryId || form.defaultExpenseCategoryId}
+                            onChange={(value) => handleExpenseCategorySelect(line.id, value)}
+                            options={categoryOptions}
+                            placeholder={
+                              form.defaultExpenseCategoryId
+                                ? "Using shared category"
+                                : form.direction === "IN"
+                                  ? "No category"
+                                  : "Select category"
+                            }
+                            searchPlaceholder="Search categories…"
+                            emptyText="No matching category"
+                            triggerClassName="h-9 border-0 shadow-none bg-transparent"
+                          />
+                        </TableCell>
                         <TableCell className="p-1.5">
                           <Input
                             type="number"
@@ -1724,7 +2006,7 @@ export default function CashbookPage() {
                       </TableRow>
                     ))}
                   </TableBody>
-                </Table>
+                </table>
               </div>
 
               <div className="flex flex-wrap gap-2">
@@ -1775,7 +2057,7 @@ export default function CashbookPage() {
           <DialogHeader>
             <DialogTitle>Transfer funds</DialogTitle>
             <DialogDescription>
-              Move money from cash to a bank account, or between two bank accounts. This does not count as income or expense.
+              Move money between cash books and bank accounts. This does not count as income or expense.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 py-2">
@@ -1795,14 +2077,19 @@ export default function CashbookPage() {
               <Select
                 value={transferForm.transferType}
                 onValueChange={(value) =>
-                  setTransferForm((prev) => ({
-                    ...prev,
-                    transferType: value as "CASH_TO_BANK" | "BANK_TO_BANK" | "BANK_TO_CASH",
-                    fromBankAccountId:
-                      value === "CASH_TO_BANK" ? "" : prev.fromBankAccountId,
-                    toBankAccountId:
-                      value === "BANK_TO_CASH" ? "" : prev.toBankAccountId,
-                  }))
+                  setTransferForm((prev) => {
+                    const type = value as TransferType;
+                    const fromBank = type === "BANK_TO_BANK" || type === "BANK_TO_CASH";
+                    const toBank = type === "BANK_TO_BANK" || type === "CASH_TO_BANK";
+                    return {
+                      ...prev,
+                      transferType: type,
+                      fromBankAccountId: fromBank ? prev.fromBankAccountId : "",
+                      toBankAccountId: toBank ? prev.toBankAccountId : "",
+                      fromCashBookId: fromBank ? "" : prev.fromCashBookId,
+                      toCashBookId: toBank ? "" : prev.toCashBookId,
+                    };
+                  })
                 }
               >
                 <SelectTrigger>
@@ -1812,10 +2099,65 @@ export default function CashbookPage() {
                   <SelectItem value="CASH_TO_BANK">Cash → Bank</SelectItem>
                   <SelectItem value="BANK_TO_BANK">Bank → Bank</SelectItem>
                   <SelectItem value="BANK_TO_CASH">Bank → Cash</SelectItem>
+                  <SelectItem value="CASH_TO_CASH" disabled={cashBooks.length < 2}>
+                    Cash → Cash (between cash books){cashBooks.length < 2 ? " — add a cash book first" : ""}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
-            {transferForm.transferType !== "CASH_TO_BANK" && (
+            {(transferForm.transferType === "CASH_TO_BANK" || transferForm.transferType === "CASH_TO_CASH") &&
+              cashBooks.length > 1 && (
+              <div>
+                <Label>From cash book</Label>
+                <Select
+                  value={transferForm.fromCashBookId || undefined}
+                  onValueChange={(value) =>
+                    setTransferForm((prev) => ({ ...prev, fromCashBookId: value }))
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select source cash book" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {cashBooks.map((book) => (
+                      <SelectItem key={book.CashBookID} value={String(book.CashBookID)}>
+                        {book.Name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            {(transferForm.transferType === "BANK_TO_CASH" || transferForm.transferType === "CASH_TO_CASH") &&
+              cashBooks.length > 1 && (
+              <div>
+                <Label>To cash book</Label>
+                <Select
+                  value={transferForm.toCashBookId || undefined}
+                  onValueChange={(value) =>
+                    setTransferForm((prev) => ({ ...prev, toCashBookId: value }))
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select destination cash book" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {cashBooks
+                      .filter(
+                        (book) =>
+                          transferForm.transferType !== "CASH_TO_CASH" ||
+                          String(book.CashBookID) !== transferForm.fromCashBookId
+                      )
+                      .map((book) => (
+                        <SelectItem key={book.CashBookID} value={String(book.CashBookID)}>
+                          {book.Name}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            {(transferForm.transferType === "BANK_TO_BANK" || transferForm.transferType === "BANK_TO_CASH") && (
               <div>
                 <Label>From bank account</Label>
                 <Select
@@ -1850,7 +2192,7 @@ export default function CashbookPage() {
                 </Select>
               </div>
             )}
-            {transferForm.transferType !== "BANK_TO_CASH" && (
+            {(transferForm.transferType === "BANK_TO_BANK" || transferForm.transferType === "CASH_TO_BANK") && (
             <div>
               <Label>To bank account</Label>
               <Select
@@ -1944,7 +2286,7 @@ export default function CashbookPage() {
       >
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>New expense category</DialogTitle>
+            <DialogTitle>New {newCategoryKind === "INCOME" ? "income" : "expense"} category</DialogTitle>
             <DialogDescription>
               Create a main category, or choose a parent to add a subcategory under it.
             </DialogDescription>
@@ -2435,6 +2777,33 @@ export default function CashbookPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <CashBooksDialog
+        open={cashBooksOpen}
+        onOpenChange={setCashBooksOpen}
+        businessLineId={getBusinessLineID()}
+        cashBooks={cashBooks}
+        balances={cashBookBalances}
+        onChanged={fetchData}
+      />
+
+      <ManageCategoriesDialog
+        open={categoriesOpen}
+        onOpenChange={setCategoriesOpen}
+        businessLineId={getBusinessLineID()}
+        expenseCategories={expenseCategories}
+        incomeCategories={incomeCategories}
+        onChanged={async () => {
+          await Promise.all([fetchExpenseCategories(), fetchIncomeCategories()]);
+          await fetchData();
+        }}
+        onAddNew={(kind) => {
+          setNewCategoryKind(kind);
+          setCategoryLineId(null);
+          setNewCategoryName("");
+          setNewCategoryParentId("");
+          setNewCategoryOpen(true);
+        }}
+      />
     </>
   );
 }

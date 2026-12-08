@@ -13,6 +13,7 @@ import {
     Box,
     Briefcase,
     BookOpen,
+    Scale,
     LogOut
 } from "lucide-react";
 import { useAuth } from "@/app/auth/auth-context";
@@ -51,6 +52,7 @@ const allNavigationItems = [
     { name: "Users", href: "/users", icon: Users, roles: ["superuser", "admin"] },
     { name: "Credit Management", href: "/credit-management", icon: DollarSign, roles: ["superuser", "admin", "management"] },
     { name: "Cashbook", href: "/cashbook", icon: BookOpen, roles: ["superuser", "admin", "management"] },
+    { name: "Bank Reconciliation", href: "/bank-reconciliation", icon: Scale, roles: ["superuser", "admin", "management"] },
     { name: "Opening Balances", href: "/opening-balances", icon: DollarSign, roles: ["superuser", "admin", "management"] },
 ];
 
@@ -225,4 +227,4 @@ export function AppSidebar() {
             </SidebarContent>
         </Sidebar>
     );
-}
+}
