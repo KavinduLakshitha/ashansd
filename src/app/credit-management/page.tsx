@@ -31,6 +31,7 @@ import { DatePickerWithRange } from '@/components/DateRange';
 import BankAccountSelect from '@/components/BankAccountSelect';
 import CashBookSelect from '@/components/CashBookSelect';
 import CustomerPaymentsTab from '@/components/CustomerPaymentsTab';
+import CustomerAdvancesTab from '@/components/CustomerAdvancesTab';
 import { format } from 'date-fns';
 import { AxiosError } from 'axios';
 import { toast } from '@/hooks/use-toast';
@@ -57,6 +58,8 @@ interface Cheque {
   CustomerID: number;
   CreditLimit: number;
   SaleID: number;
+  // Set when the cheque was given as an advance payment (no bill yet).
+  AdvanceID?: number | null;
 }
 
 interface Credit {
@@ -385,7 +388,7 @@ const PaymentManagement = () => {
   });
   const [chequeActionBusy, setChequeActionBusy] = useState(false);
   // Keep the open tab when the list reloads after an action
-  const [activeTab, setActiveTab] = useState<'credit' | 'cheques' | 'payments'>('credit');
+  const [activeTab, setActiveTab] = useState<'credit' | 'cheques' | 'payments' | 'advances'>('credit');
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
 
   const fetchCustomers = useCallback(async () => {
@@ -590,6 +593,35 @@ const PaymentManagement = () => {
     };
   }, [selectedCustomers, allPendingPayments]);
 
+  // Advance (paid before a bill) each customer can still use.
+  const [advanceAvailable, setAdvanceAvailable] = useState<Map<number, number>>(new Map());
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const businessLineId = getBusinessLineID();
+        const response = await axios.get(
+          `${process.env.NEXT_PUBLIC_API_URL}/payments/customer-advances/${businessLineId}/available`
+        );
+        const map = new Map<number, number>();
+        (response.data?.data || []).forEach((row: { CustomerID: number; Available: number }) =>
+          map.set(Number(row.CustomerID), Number(row.Available) || 0)
+        );
+        if (!cancelled) setAdvanceAvailable(map);
+      } catch (err) {
+        console.error('Error loading advances:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [allPendingPayments, getBusinessLineID]);
+
+  const selectedAdvanceAvailable = useMemo(
+    () => selectedCustomers.reduce((sum, id) => sum + (advanceAvailable.get(id) ?? 0), 0),
+    [selectedCustomers, advanceAvailable]
+  );
+
   // Open confirmation dialog for Realize Cheque
   const confirmRealizeCheque = (cheque: Cheque) => {
     openRealizeDialog([cheque]);
@@ -760,6 +792,15 @@ const PaymentManagement = () => {
 
   // Open confirmation dialog for Delete Cheque Realization
   const confirmDeleteChequeRealization = (cheque: Cheque) => {
+    // An advance cheque has no sale; it is deleted with its advance.
+    if (cheque.AdvanceID) {
+      toast({
+        title: 'Advance cheque',
+        description: 'This cheque is an advance payment. Delete it from the Advances tab.',
+      });
+      setActiveTab('advances');
+      return;
+    }
     setConfirmDialog({
       isOpen: true,
       type: 'delete_cheque',
@@ -1481,6 +1522,15 @@ const PaymentManagement = () => {
                   <div>
                     <p className="text-sm text-muted-foreground">Customer Total Outstanding</p>
                     <p className="text-2xl font-bold">{formatCurrency(customerOutstanding)}</p>
+                    {selectedAdvanceAvailable > 0.009 && (
+                      <button
+                        type="button"
+                        className="mt-1 text-sm text-green-700 underline-offset-2 hover:underline"
+                        onClick={() => setActiveTab('advances')}
+                      >
+                        Advance available: {formatCurrency(selectedAdvanceAvailable)}
+                      </button>
+                    )}
                   </div>
                   <p className="text-sm text-muted-foreground">
                     {selectedCustomerNames.join(', ')}
@@ -1499,7 +1549,7 @@ const PaymentManagement = () => {
         
         <Tabs
           value={activeTab}
-          onValueChange={(value) => setActiveTab(value as 'credit' | 'cheques' | 'payments')}
+          onValueChange={(value) => setActiveTab(value as 'credit' | 'cheques' | 'payments' | 'advances')}
           className="mt-4 ml-4"
         >
           <TabsList>
@@ -1510,6 +1560,7 @@ const PaymentManagement = () => {
               Pending Cheques ({pendingPayments.pendingCheques.length})
             </TabsTrigger>
             <TabsTrigger value="payments">Payments Received</TabsTrigger>
+            <TabsTrigger value="advances">Advances</TabsTrigger>
           </TabsList>
 
           <TabsContent value="cheques">
@@ -1575,7 +1626,12 @@ const PaymentManagement = () => {
                         />
                       </TableCell>
                       <TableCell>{cheque.ChequeNumber}</TableCell>
-                      <TableCell>{cheque.CustomerName}</TableCell>
+                      <TableCell>
+                        {cheque.CustomerName}
+                        {cheque.AdvanceID && (
+                          <span className="ml-1 rounded border px-1 text-[10px] text-muted-foreground">Advance</span>
+                        )}
+                      </TableCell>
                       <TableCell>
                         {cheque.ReceivedDate
                           ? format(new Date(cheque.ReceivedDate), 'yyyy-MM-dd')
@@ -1694,7 +1750,12 @@ const PaymentManagement = () => {
                         />
                       </TableCell>
                       <TableCell>{cheque.ChequeNumber}</TableCell>
-                      <TableCell>{cheque.CustomerName}</TableCell>
+                      <TableCell>
+                        {cheque.CustomerName}
+                        {cheque.AdvanceID && (
+                          <span className="ml-1 rounded border px-1 text-[10px] text-muted-foreground">Advance</span>
+                        )}
+                      </TableCell>
                       <TableCell>
                         {cheque.DepositedDate
                           ? format(new Date(cheque.DepositedDate), 'yyyy-MM-dd')
@@ -1891,6 +1952,14 @@ const PaymentManagement = () => {
           <TabsContent value="payments">
             <CustomerPaymentsTab
               businessLineId={getBusinessLineID()}
+              customerIds={selectedCustomers}
+              onChanged={fetchPendingPayments}
+            />
+          </TabsContent>
+          <TabsContent value="advances">
+            <CustomerAdvancesTab
+              businessLineId={getBusinessLineID()}
+              customers={customers}
               customerIds={selectedCustomers}
               onChanged={fetchPendingPayments}
             />
@@ -2261,4 +2330,4 @@ const PaymentManagement = () => {
   );
 };
 
-export default PaymentManagement;
+export default PaymentManagement;

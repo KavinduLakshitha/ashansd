@@ -52,6 +52,8 @@ interface StatementLine {
   Direction: "IN" | "OUT";
   Amount: number | string;
   ReconStatus: "PENDING" | "RECONCILED";
+  // Set when the line was copied from a bank entry typed into the Cashbook.
+  SourceEntryID?: number | null;
 }
 
 interface Summary {
@@ -302,7 +304,21 @@ export default function BankReconciliationPage() {
     const usedEntries = new Set<number>();
     const dayMs = 24 * 60 * 60 * 1000;
 
+    // Lines copied from the Cashbook pair with their own entry first.
+    const pendingLines: StatementLine[] = [];
     for (const line of statementLines) {
+      const source = line.SourceEntryID
+        ? bookEntries.find((entry) => entry.EntryID === line.SourceEntryID && !usedEntries.has(entry.EntryID))
+        : undefined;
+      if (source) {
+        usedEntries.add(source.EntryID);
+        pairs.push({ entry: source, line });
+      } else {
+        pendingLines.push(line);
+      }
+    }
+
+    for (const line of pendingLines) {
       const candidates = bookEntries.filter(
         (entry) =>
           !usedEntries.has(entry.EntryID) &&
@@ -310,7 +326,7 @@ export default function BankReconciliationPage() {
           Math.abs(Number(entry.Amount) - Number(line.Amount)) < 0.01 &&
           Math.abs(new Date(entry.EntryDate).getTime() - new Date(line.TxnDate).getTime()) <= 7 * dayMs
       );
-      const rivals = statementLines.filter(
+      const rivals = pendingLines.filter(
         (other) =>
           other.StatementLineID !== line.StatementLineID &&
           other.Direction === line.Direction &&
@@ -683,7 +699,7 @@ export default function BankReconciliationPage() {
                             ) : statementLines.length === 0 ? (
                               <TableRow>
                                 <TableCell colSpan={6} className="text-center py-6 text-muted-foreground">
-                                  No statement lines yet. Use “Add statement lines” and paste rows from the bank statement.
+                                  No statement lines yet. Bank entries you add in the Cashbook appear here, or use “Add statement lines” to paste rows from the bank statement.
                                 </TableCell>
                               </TableRow>
                             ) : (
@@ -706,12 +722,19 @@ export default function BankReconciliationPage() {
                                   <TableCell className="whitespace-nowrap">{formatDay(line.TxnDate)}</TableCell>
                                   <TableCell className="max-w-[220px]">
                                     <div className="truncate" title={line.Description || ""}>{line.Description || "—"}</div>
-                                    {line.Reference && (
-                                      <div className="text-[11px] text-muted-foreground">Ref {line.Reference}</div>
+                                    {line.SourceEntryID ? (
+                                      <Badge variant="outline" className="mt-0.5 text-[10px] px-1.5 py-0 font-normal">
+                                        From Cashbook
+                                      </Badge>
+                                    ) : (
+                                      line.Reference && (
+                                        <div className="text-[11px] text-muted-foreground">Ref {line.Reference}</div>
+                                      )
                                     )}
                                   </TableCell>
                                   {amountCells(line)}
                                   <TableCell onClick={(e) => e.stopPropagation()}>
+                                    {!line.SourceEntryID && (
                                     <Button
                                       variant="ghost"
                                       size="sm"
@@ -721,6 +744,7 @@ export default function BankReconciliationPage() {
                                     >
                                       <Trash2 className="h-3.5 w-3.5" />
                                     </Button>
+                                    )}
                                   </TableCell>
                                 </TableRow>
                               ))

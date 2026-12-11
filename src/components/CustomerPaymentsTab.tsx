@@ -58,7 +58,7 @@ interface CustomerPayment {
   CustomerID: number;
   CustomerName: string;
   PaymentDate: string;
-  PaymentMethod: "CASH" | "BANK_TRANSFER" | "CHEQUE";
+  PaymentMethod: "CASH" | "BANK_TRANSFER" | "CHEQUE" | "ADVANCE";
   Amount: number;
   BankAccountID: number | null;
   BankAccountName: string | null;
@@ -77,7 +77,7 @@ interface CustomerPayment {
 interface EditState {
   payment: CustomerPayment;
   paymentDate: string;
-  paymentMethod: "CASH" | "BANK_TRANSFER" | "CHEQUE";
+  paymentMethod: "CASH" | "BANK_TRANSFER" | "CHEQUE" | "ADVANCE";
   bankAccountId: string;
   cashBookId: string;
   note: string;
@@ -101,6 +101,7 @@ const methodLabel = (payment: CustomerPayment) => {
     return `Bank${payment.BankAccountName ? ` — ${payment.BankAccountName}` : ""}`;
   }
   if (payment.PaymentMethod === "CHEQUE") return "Cheque";
+  if (payment.PaymentMethod === "ADVANCE") return "From advance";
   return `Cash${payment.CashBookName ? ` — ${payment.CashBookName}` : ""}`;
 };
 
@@ -353,7 +354,7 @@ export default function CustomerPaymentsTab({
                 />
               </div>
 
-              {edit.payment.PaymentMethod !== "CHEQUE" && (
+              {edit.payment.PaymentMethod !== "CHEQUE" && edit.payment.PaymentMethod !== "ADVANCE" && (
                 <div>
                   <Label>Paid by</Label>
                   <Select
@@ -460,7 +461,10 @@ export default function CustomerPaymentsTab({
               {deleteTarget?.CustomerName} · {deleteTarget ? formatCurrency(deleteTarget.Amount) : ""} on{" "}
               {dayString(deleteTarget?.PaymentDate || null)}. The bills below go back to pending with their
               full amount
-              {deleteTarget?.cheques.length ? ", the cheque is removed" : ""} and the cash book line is removed.
+              {deleteTarget?.cheques.length ? ", the cheque is removed" : ""}
+              {deleteTarget?.PaymentMethod === "ADVANCE"
+                ? " and the amount goes back on the customer's advance."
+                : " and the cash book line is removed."}
               This cannot be undone, but you can settle again.
             </DialogDescription>
           </DialogHeader>
